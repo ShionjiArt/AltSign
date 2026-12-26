@@ -11,6 +11,25 @@ import Foundation
 @_exported import CAltSign
 import CAltSign.Private
 
+// PATCHED (Sakuya): write diagnostics to ~/Library/Logs/AltServer-SMS2FA.log (and NSLog).
+fileprivate func altDebugLog(_ message: String)
+{
+    let line = "\(Date()) \(message)\n"
+    NSLog("%@", line as NSString)
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AltServer-SMS2FA.log")
+    guard let data = line.data(using: .utf8) else { return }
+    if let handle = try? FileHandle(forWritingTo: url)
+    {
+        handle.seekToEndOfFile()
+        handle.write(data)
+        handle.closeFile()
+    }
+    else
+    {
+        try? data.write(to: url)
+    }
+}
+
 // Stable identity for one SRP flow. Refreshing its OTP must not switch devices
 // or let a later sign-in change this flow's User-Agent.
 private struct AuthenticationIdentity
@@ -183,8 +202,15 @@ public extension ALTAppleAPI
                                 // It then answers with hsc 409 and no "au" value instead of "trustedDeviceSecondaryAuth".
                                 let authType = statusDictionary["au"] as? String
                                 let isCodeAlreadySent = (authType ?? "").isEmpty && statusDictionary["hsc"] as? Int == 409
+                                altDebugLog("[SMS2FA] login status: au=\(authType ?? "nil") hsc=\(statusDictionary["hsc"] ?? "nil") ec=\(statusDictionary["ec"] ?? "nil") em=\(statusDictionary["em"] ?? "nil")")
+                                
+                                // PATCHED (Sakuya): Apple answers "secondaryAuth" (SMS only) for this account, but refuses SMS for
+                                // third-party anisette (HTTP 403). ALTForceTrustedDevice2FA (default on) asks Apple to push the code
+                                // to trusted devices instead.
+                                let forceTrustedDevice = (UserDefaults.standard.object(forKey: "ALTForceTrustedDevice2FA") as? Bool) ?? true
+                                let effectiveAuthType = (authType == "secondaryAuth" && forceTrustedDevice) ? "trustedDeviceSecondaryAuth" : authType
                             
-                                switch isCodeAlreadySent ? "trustedDeviceSecondaryAuth" : authType
+                                switch isCodeAlreadySent ? "trustedDeviceSecondaryAuth" : effectiveAuthType
                                 {
                                 case "trustedDeviceSecondaryAuth":
                                     guard let verificationHandler = verificationHandler else { throw ALTAppleAPIError(.requiresTwoFactorAuthentication) }
@@ -364,6 +390,7 @@ private extension ALTAppleAPI
                         do
                         {
                             let (data, httpResponse) = try result.get()
+                            altDebugLog("[SMS2FA] GET /grandslam/GsService2/validate -> HTTP \(httpResponse.statusCode): \(String(data: data.prefix(600), encoding: .utf8) ?? "<\(data.count) bytes>")")
                             
                             guard (200 ..< 300).contains(httpResponse.statusCode) else { throw ALTAppleAPIError.unknown(statusCode: httpResponse.statusCode) }
                             
@@ -403,11 +430,13 @@ private extension ALTAppleAPI
         }
         
         let request = self.makeTwoFactorCodeRequest(url: requestURL, dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData)
+        altDebugLog("[SMS2FA] requesting trusted-device code (GET /auth/verify/trusteddevice)")
         
         self.sendGSARequest(request) { (result) in
             do
             {
-                let (_, response) = try result.get()
+                let (trustedData, response) = try result.get()
+                altDebugLog("[SMS2FA] GET /auth/verify/trusteddevice -> HTTP \(response.statusCode): \(String(data: trustedData.prefix(600), encoding: .utf8) ?? "<\(trustedData.count) bytes>")")
                 guard (200 ..< 300).contains(response.statusCode) else {
                     throw ALTAppleAPIError.unknown(statusCode: response.statusCode, failure: NSLocalizedString("Could not request a verification code from Apple.", comment: ""))
                 }
@@ -421,28 +450,41 @@ private extension ALTAppleAPI
         }
     }
     
+    // PATCHED (Sakuya): Apple's trusted phone number IDs are not always 1,
+    // so read the ID from `defaults write com.rileytestut.AltServer ALTSMSPhoneNumberID -int <id>`,
+    // and use the JSON SMS endpoints that iloader/isideload use. Logs results via NSLog with prefix [SMS2FA].
     func requestSMSTwoFactorCode(dsid: String,
                                  idmsToken: String,
                                  anisetteData: ALTAnisetteData,
                                  verificationHandler: @escaping (@escaping (String?) -> Void) -> Void,
                                  completionHandler: @escaping (Result<Void, Error>) -> Void)
     {
-        let requestURL = URL(string: "https://gsa.apple.com/auth/verify/phone/put?mode=sms")!
-        let verifyURL = URL(string: "https://gsa.apple.com/auth/verify/phone/securitycode?referrer=/auth/verify/phone/put")!
-
-        var request = self.makeTwoFactorCodeRequest(url: requestURL, dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData)
-        request.httpMethod = "POST"
-
+        let configuredID = UserDefaults.standard.integer(forKey: "ALTSMSPhoneNumberID")
+        let phoneNumberID = configuredID > 0 ? configuredID : 1
+        
+        let requestURL = URL(string: "https://gsa.apple.com/auth/verify/phone")!
+        let verifyURL = URL(string: "https://gsa.apple.com/auth/verify/phone/securitycode")!
+        
+        func describe(_ data: Data) -> String
+        {
+            return String(data: data.prefix(600), encoding: .utf8) ?? "<\(data.count) bytes>"
+        }
+        
+        func makeJSONRequest(url: URL, method: String, body: [String: Any], anisetteData: ALTAnisetteData) throws -> URLRequest
+        {
+            var request = self.makeTwoFactorCodeRequest(url: url, dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData)
+            request.httpMethod = method
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
+            return request
+        }
+        
+        let request: URLRequest
         do
         {
-            let bodyXML = [
-                "serverInfo": [
-                    "phoneNumber.id": "1"
-                ]
-            ] as [String : Any]
-            
-            let bodyData = try PropertyListSerialization.data(fromPropertyList: bodyXML, format: .xml, options: 0)
-            request.httpBody = bodyData
+            let sendBody: [String: Any] = ["phoneNumber": ["id": phoneNumberID], "mode": "sms"]
+            request = try makeJSONRequest(url: requestURL, method: "PUT", body: sendBody, anisetteData: anisetteData)
         }
         catch
         {
@@ -450,54 +492,61 @@ private extension ALTAppleAPI
             return
         }
         
+        altDebugLog("[SMS2FA] requesting SMS code for phoneNumber.id=\(phoneNumberID)")
+        
         self.sendGSARequest(request) { (result) in
             do
             {
-                let (_, response) = try result.get()
-                guard (200 ..< 300).contains(response.statusCode) else {
-                    throw ALTAppleAPIError.unknown(statusCode: response.statusCode, failure: NSLocalizedString("Could not request an SMS verification code from Apple.", comment: ""))
+                let (data, response) = try result.get()
+                let responseText = describe(data)
+                altDebugLog("[SMS2FA] PUT /auth/verify/phone -> HTTP \(response.statusCode): \(responseText)")
+                
+                // -22979 / -22981: Apple refused to send another SMS, but the last code is still valid.
+                let isCodeStillActive = responseText.contains("-22979") || responseText.contains("-22981")
+                guard (200 ..< 300).contains(response.statusCode) || isCodeStillActive else {
+                    throw ALTAppleAPIError.unknown(statusCode: response.statusCode, failure: "Could not request an SMS verification code from Apple (phoneNumber.id=\(phoneNumberID), HTTP \(response.statusCode)): \(responseText)")
                 }
                 
                 func responseHandler(verificationCode: String?)
                 {
-                    do
-                    {
-                        guard let verificationCode = verificationCode else { throw ALTAppleAPIError(.requiresTwoFactorAuthentication) }
-                        
-                        var request = self.makeTwoFactorCodeRequest(url: verifyURL, dsid: dsid, idmsToken: idmsToken, anisetteData: anisetteData)
-                        request.httpMethod = "POST"
-                        
-                        let bodyXML = [
-                            "securityCode.code": verificationCode,
-                            "serverInfo": [
-                                "mode": "sms",
-                                "phoneNumber.id": "1"
+                    guard let verificationCode = verificationCode else { return completionHandler(.failure(ALTAppleAPIError(.requiresTwoFactorAuthentication))) }
+                    
+                    // Typing the code can take a while, so fetch fresh anisette data first.
+                    self.refreshAnisetteData(anisetteData) { (result) in
+                        do
+                        {
+                            let anisetteData = try result.get()
+                            let verifyBody: [String: Any] = [
+                                "securityCode": ["code": verificationCode],
+                                "phoneNumber": ["id": phoneNumberID],
+                                "mode": "sms"
                             ]
-                        ] as [String : Any]
-                        
-                        let bodyData = try PropertyListSerialization.data(fromPropertyList: bodyXML, format: .xml, options: 0)
-                        request.httpBody = bodyData
-                        
-                        self.sendGSARequest(request) { (result) in
-                            do
-                            {
-                                let (_, httpResponse) = try result.get()
-                                
-                                guard httpResponse.statusCode == 200,
-                                      httpResponse.allHeaderFields.keys.contains("X-Apple-PE-Token") // PE token is included in headers if we sent correct verification code.
-                                else { throw ALTAppleAPIError(.incorrectVerificationCode) }
-                                
-                                completionHandler(.success(()))
-                            }
-                            catch
-                            {
-                                completionHandler(.failure(error))
+                            let request = try makeJSONRequest(url: verifyURL, method: "POST", body: verifyBody, anisetteData: anisetteData)
+                            
+                            self.sendGSARequest(request) { (result) in
+                                do
+                                {
+                                    let (data, httpResponse) = try result.get()
+                                    let responseText = describe(data)
+                                    altDebugLog("[SMS2FA] POST /auth/verify/phone/securitycode -> HTTP \(httpResponse.statusCode): \(responseText)")
+                                    
+                                    guard (200 ..< 300).contains(httpResponse.statusCode) else {
+                                        if responseText.contains("-21669") { throw ALTAppleAPIError(.incorrectVerificationCode) }
+                                        throw ALTAppleAPIError.unknown(statusCode: httpResponse.statusCode, failure: "Apple rejected the SMS verification code (HTTP \(httpResponse.statusCode)): \(responseText)")
+                                    }
+                                    
+                                    completionHandler(.success(()))
+                                }
+                                catch
+                                {
+                                    completionHandler(.failure(error))
+                                }
                             }
                         }
-                    }
-                    catch
-                    {
-                        completionHandler(.failure(error))
+                        catch
+                        {
+                            completionHandler(.failure(error))
+                        }
                     }
                 }
                 
